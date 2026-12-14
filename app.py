@@ -25,6 +25,12 @@ st.set_page_config(
     initial_sidebar_state="collapsed"
 )
 
+# Initialize Separate Price Sync Memory for Gas & Crude
+if "gas_offset" not in st.session_state:
+    st.session_state.gas_offset = 0.0
+if "crude_offset" not in st.session_state:
+    st.session_state.crude_offset = 0.0
+
 # Custom High-Contrast Trading Terminal CSS
 st.markdown("""
 <style>
@@ -142,9 +148,9 @@ else:
     session_status = "⚪ ASIAN / OFF-HOURS (Base Consolidation)"
 
 # ==============================================================================
-# SECTION 5: TIMEFRAME SELECTOR & CONTROLS
+# SECTION 5: TIMEFRAME & CONTRACT CONTROLS
 # ==============================================================================
-col_ctrl1, col_ctrl2, col_ctrl3 = st.columns([2, 1, 1])
+col_ctrl1, col_ctrl2 = st.columns([1.4, 1])
 with col_ctrl1:
     tf_choice = st.selectbox(
         "⏱️ Timeframe Analysis:",
@@ -157,14 +163,7 @@ with col_ctrl1:
         ]
     )
 with col_ctrl2:
-    active_contract = st.selectbox("Contract Type:", ["Natural Gas Mini", "Crude Oil Mini"])
-with col_ctrl3:
-    rate_adjust = st.number_input(
-        "Rate Offset (₹):",
-        value=0.0,
-        step=0.5,
-        help="Selected contract ko broker rate se exact match karne ke liye (+/-)."
-    )
+    active_contract = st.selectbox("Contract Type (Voice & Calculator):", ["Natural Gas Mini", "Crude Oil Mini"])
 
 tf_map = {
     "5 Minute (Fast Scalping)": ("5m", "3d", pd.Timedelta(minutes=5)),
@@ -176,7 +175,7 @@ tf_map = {
 interval_val, period_val, tf_delta = tf_map[tf_choice]
 
 # ==============================================================================
-# SECTION 6: INSTITUTIONAL QUANT ENGINE (30s CACHE + STRICT TRADE FILTER)
+# SECTION 6: INSTITUTIONAL QUANT ENGINE (30s CACHE + SEPARATE PRICE SYNC)
 # ==============================================================================
 @st.cache_data(ttl=300, show_spinner=False)
 def fetch_live_usdinr():
@@ -195,15 +194,12 @@ def fetch_live_usdinr():
 usd_inr_live = fetch_live_usdinr()
 
 @st.cache_data(ttl=30, show_spinner=False)
-def calculate_quant_analytics(interv, per, offset, active_c, usd_inr):
+def calculate_quant_analytics(interv, per, gas_off, crude_off, usd_inr):
     try:
         t_crude = yf.Ticker("CL=F")
         t_gas = yf.Ticker("NG=F")
         df_c_raw = t_crude.history(period=per, interval=interv)
         df_g_raw = t_gas.history(period=per, interval=interv)
-
-        gas_offset = float(offset) if active_c == "Natural Gas Mini" else 0.0
-        crude_offset = float(offset) if active_c == "Crude Oil Mini" else 0.0
 
         def process_quant_asset(df_in, asset_offset, is_gas=False):
             if df_in is None or df_in.empty:
@@ -229,8 +225,11 @@ def calculate_quant_analytics(interv, per, offset, active_c, usd_inr):
             else:
                 df.index = df.index.tz_convert(ist)
 
-            # Live USD/INR scaling + Broker Offset
-            df["C_INR"] = (df["Close"] * usd_inr) + asset_offset
+            # Raw un-offset INR rate + Independent Broker Sync Offset
+            base_c = df["Close"] * usd_inr
+            base_price = float(base_c.iloc[-1])
+
+            df["C_INR"] = base_c + asset_offset
             df["O_INR"] = (df["Open"] * usd_inr) + asset_offset
             df["H_INR"] = (df["High"] * usd_inr) + asset_offset
             df["L_INR"] = (df["Low"] * usd_inr) + asset_offset
@@ -288,6 +287,7 @@ def calculate_quant_analytics(interv, per, offset, active_c, usd_inr):
 
             return {
                 "price": price,
+                "base_price": base_price,
                 "usd_price": float(curr["Close"]),
                 "change": change_pct,
                 "trend": trend,
@@ -311,8 +311,8 @@ def calculate_quant_analytics(interv, per, offset, active_c, usd_inr):
                 "df": df.tail(24)
             }
 
-        crude = process_quant_asset(df_c_raw, crude_offset, is_gas=False)
-        gas = process_quant_asset(df_g_raw, gas_offset, is_gas=True)
+        crude = process_quant_asset(df_c_raw, float(crude_off), is_gas=False)
+        gas = process_quant_asset(df_g_raw, float(gas_off), is_gas=True)
         return crude, gas
     except Exception:
         return None, None
@@ -515,8 +515,69 @@ def compute_institutional_mechanics(df, current_price, oi_res, oi_sup, r1, r2, s
     return setup, trap, prediction, strikes
 
 crude_data, gas_data = calculate_quant_analytics(
-    interval_val, period_val, rate_adjust, active_contract, usd_inr_live
+    interval_val,
+    period_val,
+    st.session_state.gas_offset,
+    st.session_state.crude_offset,
+    usd_inr_live
 )
+
+# ==============================================================================
+# SECTION 5B: SEPARATE EXACT MCX PRICE SYNC BAR (ZERO KHICHDI)
+# ==============================================================================
+sync_col1, sync_col2 = st.columns(2)
+
+with sync_col1:
+    with st.form("ng_exact_sync_form", clear_on_submit=False):
+        ng_curr_disp = round(float(gas_data["price"]), 1) if gas_data else 0.0
+        ng_off_disp = float(st.session_state.gas_offset)
+        st.caption(f"🔥 **Natural Gas Mini Price Match** | App Rate: `₹{ng_curr_disp:.1f}` (Sync Diff: `{ng_off_disp:+.1f}`)")
+        ng_in_c1, ng_in_c2, ng_in_c3 = st.columns([2, 1, 1])
+        with ng_in_c1:
+            ng_exact_val = st.number_input(
+                "NG Exact MCX Rate (₹)",
+                value=float(ng_curr_disp),
+                step=0.1,
+                label_visibility="collapsed",
+                key="ng_exact_input"
+            )
+        with ng_in_c2:
+            ng_sync_btn = st.form_submit_button("✅ Sync NG", use_container_width=True)
+        with ng_in_c3:
+            ng_reset_btn = st.form_submit_button("↺ Reset", use_container_width=True)
+
+    if ng_sync_btn and gas_data:
+        st.session_state.gas_offset = round(float(ng_exact_val) - float(gas_data["base_price"]), 2)
+        st.rerun()
+    if ng_reset_btn:
+        st.session_state.gas_offset = 0.0
+        st.rerun()
+
+with sync_col2:
+    with st.form("crude_exact_sync_form", clear_on_submit=False):
+        cr_curr_disp = round(float(crude_data["price"]), 1) if crude_data else 0.0
+        cr_off_disp = float(st.session_state.crude_offset)
+        st.caption(f"🛢️ **Crude Oil Mini Price Match** | App Rate: `₹{cr_curr_disp:.1f}` (Sync Diff: `{cr_off_disp:+.1f}`)")
+        cr_in_c1, cr_in_c2, cr_in_c3 = st.columns([2, 1, 1])
+        with cr_in_c1:
+            cr_exact_val = st.number_input(
+                "Crude Exact MCX Rate (₹)",
+                value=float(cr_curr_disp),
+                step=1.0,
+                label_visibility="collapsed",
+                key="cr_exact_input"
+            )
+        with cr_in_c2:
+            cr_sync_btn = st.form_submit_button("✅ Sync Crude", use_container_width=True)
+        with cr_in_c3:
+            cr_reset_btn = st.form_submit_button("↺ Reset", use_container_width=True)
+
+    if cr_sync_btn and crude_data:
+        st.session_state.crude_offset = round(float(cr_exact_val) - float(crude_data["base_price"]), 2)
+        st.rerun()
+    if cr_reset_btn:
+        st.session_state.crude_offset = 0.0
+        st.rerun()
 
 # Voice Trigger Integration (Sirf jab real trade setup trigger ho)
 voice_alert_text = ""
