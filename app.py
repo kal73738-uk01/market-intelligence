@@ -7,7 +7,6 @@ from datetime import datetime, timedelta
 import pytz
 import time
 import yfinance as yf
-from concurrent.futures import ThreadPoolExecutor
 
 # ==========================================
 # 1. PAGE CONFIG & DARK UI STYLING
@@ -78,6 +77,8 @@ def fetch_market_data(yf_ticker: str, yf_tf: str, usd_inr: float, price_offset: 
     try:
         hist = yf.Ticker(yf_ticker).history(period="5d", interval=yf_tf)
         if hist is not None and not hist.empty and len(hist) >= 30:
+            if isinstance(hist.columns, pd.MultiIndex):
+                hist.columns = hist.columns.get_level_values(0)
             hist = hist.reset_index()
             t_col = "Datetime" if "Datetime" in hist.columns else "Date"
             hist["timestamp"] = pd.to_datetime(hist[t_col])
@@ -88,8 +89,11 @@ def fetch_market_data(yf_ticker: str, yf_tf: str, usd_inr: float, price_offset: 
 
             df = hist[["timestamp", "Open", "High", "Low", "Close", "Volume"]].copy()
             for col in ["Open", "High", "Low", "Close"]:
-                df[col] = (df[col] * usd_inr + price_offset).round(2)
-            is_live = True
+                df[col] = (pd.to_numeric(df[col], errors="coerce") * usd_inr + price_offset).round(2)
+            df["Volume"] = pd.to_numeric(df["Volume"], errors="coerce").fillna(1)
+            df = df.dropna(subset=["Open", "High", "Low", "Close"])
+            if len(df) >= 30:
+                is_live = True
     except Exception:
         pass
 
@@ -107,15 +111,17 @@ def compute_supertrend(df, multiplier=3.0):
     upperband = hl2 + (multiplier * df["ATR"])
     lowerband = hl2 - (multiplier * df["ATR"])
 
-    f_up = upperband.copy().values
-    f_low = lowerband.copy().values
+    u_arr = upperband.to_numpy(dtype=float, copy=True)
+    l_arr = lowerband.to_numpy(dtype=float, copy=True)
+    f_up = u_arr.copy()
+    f_low = l_arr.copy()
     st_dir = np.ones(len(df), dtype=int)
     st_line = np.zeros(len(df), dtype=float)
-    c_arr = df["Close"].values
+    c_arr = df["Close"].to_numpy(dtype=float, copy=True)
 
     for i in range(1, len(df)):
-        f_up[i] = upperband.iloc[i] if (upperband.iloc[i] < f_up[i - 1] or c_arr[i - 1] > f_up[i - 1]) else f_up[i - 1]
-        f_low[i] = lowerband.iloc[i] if (lowerband.iloc[i] > f_low[i - 1] or c_arr[i - 1] < f_low[i - 1]) else f_low[i - 1]
+        f_up[i] = u_arr[i] if (u_arr[i] < f_up[i - 1] or c_arr[i - 1] > f_up[i - 1]) else f_up[i - 1]
+        f_low[i] = l_arr[i] if (l_arr[i] > f_low[i - 1] or c_arr[i - 1] < f_low[i - 1]) else f_low[i - 1]
 
         if st_dir[i - 1] == -1 and c_arr[i] > f_up[i - 1]:
             st_dir[i] = 1
@@ -281,7 +287,7 @@ if c3.button("🔄 Refresh Now", use_container_width=True):
 
 
 # ==========================================
-# 5. PARALLEL FETCH & PANEL RENDERING
+# 5. FETCH & PANEL RENDERING
 # ==========================================
 def process_commodity(key, offset):
     spec = MCX_SPECS[key]
@@ -295,9 +301,8 @@ def process_commodity(key, offset):
         "an": an
     }
 
-with ThreadPoolExecutor(max_workers=2) as ex:
-    ng_data = ex.submit(process_commodity, "Natural Gas", ng_offset).result()
-    cr_data = ex.submit(process_commodity, "Crude Oil", cr_offset).result()
+ng_data = process_commodity("Natural Gas", ng_offset)
+cr_data = process_commodity("Crude Oil", cr_offset)
 
 if ng_data["is_live"] or cr_data["is_live"]:
     st.success(f"🟢 **Connected Automatically** — Live Global NYMEX Feed (USD/INR: ₹{usd_inr})")
